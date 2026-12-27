@@ -555,6 +555,7 @@ tupid_t find_dir_tupid_dt(tupid_t dt, const char *dir,
 		return -1;
 
 	tupid = find_dir_tupid_dt_pg(dt, &pg, last, sotgv, full_deps);
+	del_pel_group(&pg);
 	return tupid;
 }
 
@@ -638,6 +639,8 @@ tupid_t find_dir_tupid_dt_pg(tupid_t dt, struct pel_group *pg,
 				struct timespec mtime = {-1, 0};
 
 				/* Secret of the ghost valley! */
+				if(sotgv == SOTGV_LOOKUP)
+					return 0;
 				if(sotgv == SOTGV_NO_GHOST) {
 					return -1;
 				}

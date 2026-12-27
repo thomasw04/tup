@@ -33,6 +33,7 @@ int parse_lua_include_rules(struct tupfile *tf);
 int parse_lua_tupfile(struct tupfile *tf, struct buf *b, const char *name);
 void push_tupfile(struct tupfile *tf);
 void pop_tupfile(void);
+int save_tupfile_metadata(struct tupfile *tf);
 int luadb_set(const char *var, const char *value);
 int luadb_append(const char *var, const char *value);
 int luadb_copy(const char *var, int varlen, struct estring *e);

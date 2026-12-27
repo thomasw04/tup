@@ -65,7 +65,7 @@ struct tupfile {
 	struct parser_server *ps;
 	struct timespan ts;
 	char ign;
-	char circular_dep_error;
+	int dependency_error;
 	struct lua_State *ls;
 	int luaerror;
 	int use_server;
@@ -158,6 +158,7 @@ struct rule {
 
 struct bin_head;
 
+int parse_dependent_directory(struct tupfile *tf, struct tup_entry *dtent);
 int parse_dependent_tupfiles(struct path_list_head *plist, struct tupfile *tf);
 int exec_run_script(struct tupfile *tf, const char *cmdline, int lno);
 int export(struct tupfile *tf, const char *cmdline);

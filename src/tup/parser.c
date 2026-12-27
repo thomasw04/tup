@@ -225,7 +225,7 @@ int parse(struct node *n, struct graph *g, struct timespan *retts, int refactori
 	tf.full_deps = full_deps;
 	tf.including_rules = 0;
 	tf.ign = 0;
-	tf.circular_dep_error = 0;
+	tf.dependency_error = 0;
 	LIST_INIT(&tf.bin_list);
 	if(vardb_init(&tf.node_db) < 0)
 		goto out_server_stop;
@@ -294,13 +294,12 @@ int parse(struct node *n, struct graph *g, struct timespan *retts, int refactori
 				goto out_free_bs;
 		}
 	}
-	pop_tupfile();
 	if(tf.ign) {
 		if(!tf.variant->root_variant) {
 			if(n->tent->srcid == DOT_DT) {
 				struct tup_entry *srctent;
 				if(tup_entry_add(n->tent->srcid, &srctent) < 0)
-					return -1;
+					goto out_free_bs;
 				if(gitignore(&tf, srctent) < 0) {
 					goto out_free_bs;
 				}
@@ -324,6 +323,14 @@ int parse(struct node *n, struct graph *g, struct timespan *retts, int refactori
 	}
 	rc = 0;
 out_free_bs:
+	/* A Lua pcall must not let us commit a failed recursive parse
+	 * or a database error while resolving a dependency.
+	 */
+	if(tf.dependency_error)
+		rc = tf.dependency_error;
+	if(rc == 0)
+		rc = save_tupfile_metadata(&tf);
+	pop_tupfile();
 	free(b.s);
 out_close_dfd:
 	if(tf.cur_dfd >= 0 && close(tf.cur_dfd) < 0) {
@@ -389,8 +396,6 @@ out_server_stop:
 		perror("fclose");
 		rc = -1;
 	}
-	if(tf.circular_dep_error)
-		rc = CIRCULAR_DEPENDENCY_ERROR;
 
 	return rc;
 }
@@ -2577,6 +2582,60 @@ void del_pl(struct path_list *pl, struct path_list_head *head)
 	free(pl);
 }
 
+int parse_dependent_directory(struct tupfile *tf, struct tup_entry *dtent)
+{
+	struct node *n;
+	struct variant *variant;
+	tupid_t dt = dtent->tnode.tupid;
+
+	variant = tup_entry_variant(dtent);
+	if(variant != tf->variant && !variant->root_variant) {
+		fprintf(tf->f, "tup error: Unable to use files from another variant (%s) in this variant (%s)\n", variant->variant_dir, tf->variant->variant_dir);
+		return -1;
+	}
+	if(dtent->type == TUP_NODE_GENERATED_DIR) {
+		if(tupid_tree_search(&tf->directory_root, dt) == NULL) {
+			fprintf(tf->f, "tup error: Unable to use inputs from a generated directory (%lli) that isn't written to by this Tupfile.\n", dt);
+			tup_db_print(tf->f, dt);
+			return -1;
+		}
+	}
+	n = find_node(tf->g, dt);
+	/* We have to double check n->tent->type here in case a
+	 * directory was deleted and then re-created as
+	 * something else (t6073).
+	 */
+	if(n != NULL && !n->already_used && n->tent->type == TUP_NODE_DIR) {
+		int rc;
+		struct timespan ts;
+		/* Leave active directories visible to parse()'s cycle check,
+		 * including when a glob or rule closes a metadata cycle.
+		 */
+		rc = parse(n, tf->g, &ts, tf->refactoring, tf->use_server, tf->full_deps);
+		n->already_used = 1;
+		if(rc < 0) {
+			tf->dependency_error = rc;
+			if(rc == CIRCULAR_DEPENDENCY_ERROR) {
+				fprintf(tf->f, "tup error: Unable to parse dependent Tupfile due to circular directory-level dependencies: ");
+			} else {
+				fprintf(tf->f, "tup error: Unable to parse dependent Tupfile: ");
+			}
+			print_tup_entry(tf->f, n->tent);
+			fprintf(tf->f, "\n");
+			return -1;
+		}
+		/* Ignore any time the dependent Tupfile was parsing, so that
+		 * we don't account for it twice.
+		 */
+		timespan_add_delta(&tf->ts, &ts);
+	}
+	if(tent_tree_add_dup(&tf->input_root, dtent) < 0) {
+		tf->dependency_error = -1;
+		return -1;
+	}
+	return 0;
+}
+
 int parse_dependent_tupfiles(struct path_list_head *plist, struct tupfile *tf)
 {
 	struct path_list *pl;
@@ -2588,51 +2647,10 @@ int parse_dependent_tupfiles(struct path_list_head *plist, struct tupfile *tf)
 		 * non-external files, and directories that are not our own.
 		 */
 		if(!pl->bin && !pl->group && !pl->re && pl->dt != -1 && pl->dt != tf->tent->tnode.tupid) {
-			struct node *n;
 			struct tup_entry *dtent;
-			struct variant *variant;
-
 			if(tup_entry_add(pl->dt, &dtent) < 0)
 				return -1;
-			variant = tup_entry_variant(dtent);
-			if(variant != tf->variant && !variant->root_variant) {
-				fprintf(tf->f, "tup error: Unable to use files from another variant (%s) in this variant (%s)\n", variant->variant_dir, tf->variant->variant_dir);
-				return -1;
-			}
-			if(dtent->type == TUP_NODE_GENERATED_DIR) {
-				if(tupid_tree_search(&tf->directory_root, pl->dt) == NULL) {
-					fprintf(tf->f, "tup error: Unable to use inputs from a generated directory (%lli) that isn't written to by this Tupfile.\n", pl->dt);
-					tup_db_print(tf->f, pl->dt);
-					return -1;
-				}
-			}
-			n = find_node(tf->g, pl->dt);
-			/* We have to double check n->tent->type here in case a
-			 * directory was deleted and then re-created as
-			 * something else (t6073).
-			 */
-			if(n != NULL && !n->already_used && n->tent->type == TUP_NODE_DIR) {
-				int rc;
-				struct timespan ts;
-				n->already_used = 1;
-				rc = parse(n, tf->g, &ts, tf->refactoring, tf->use_server, tf->full_deps);
-				if(rc < 0) {
-					if(rc == CIRCULAR_DEPENDENCY_ERROR) {
-						fprintf(tf->f, "tup error: Unable to parse dependent Tupfile due to circular directory-level dependencies: ");
-						tf->circular_dep_error = 1;
-					} else {
-						fprintf(tf->f, "tup error: Unable to parse dependent Tupfile: ");
-					}
-					print_tup_entry(tf->f, n->tent);
-					fprintf(tf->f, "\n");
-					return -1;
-				}
-				/* Ignore any time the dependent Tupfile was parsing, so that
-				 * we don't account for it twice.
-				 */
-				timespan_add_delta(&tf->ts, &ts);
-			}
-			if(tent_tree_add_dup(&tf->input_root, dtent) < 0)
+			if(parse_dependent_directory(tf, dtent) < 0)
 				return -1;
 		}
 	}

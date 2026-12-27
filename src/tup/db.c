@@ -49,8 +49,8 @@
 #include <sys/stat.h>
 #include "sqlite3/sqlite3.h"
 
-#define DB_VERSION 19
-#define PARSER_VERSION 16
+#define DB_VERSION 20
+#define PARSER_VERSION 17
 
 enum {
 	DB_BEGIN,
@@ -70,6 +70,8 @@ enum {
 	DB_SET_DISPLAY,
 	DB_SET_FLAGS,
 	DB_SET_TYPE,
+	DB_SET_METADATA,
+	DB_GET_METADATA,
 	DB_SET_MTIME,
 	DB_SET_SRCID,
 	DB_PRINT,
@@ -310,7 +312,7 @@ int tup_db_create(int db_sync, int memory_db)
 	int x;
 	const char *dbname;
 	const char *sql[] = {
-		"create table node (id integer primary key not null, dir integer not null, type integer not null, mtime integer not null, mtime_ns integer not null, srcid integer not null, name varchar(4096), display varchar(4096), flags varchar(256), unique(dir, name))",
+		"create table node (id integer primary key not null, dir integer not null, type integer not null, mtime integer not null, mtime_ns integer not null, srcid integer not null, name varchar(4096), display varchar(4096), flags varchar(256), metadata blob, unique(dir, name))",
 		"create table normal_link (from_id integer, to_id integer, unique(from_id, to_id))",
 		"create table sticky_link (from_id integer, to_id integer, unique(from_id, to_id))",
 		"create table group_link (from_id integer, to_id integer, cmdid integer, unique(from_id, to_id, cmdid))",
@@ -326,7 +328,7 @@ int tup_db_create(int db_sync, int memory_db)
 		"create index group_index2 on group_link(cmdid)",
 		"create index srcid_index on node(srcid)",
 		"insert into config values('db_version', 0)",
-		"insert into node values(1, 0, 2, -1, 0, -1, '.', NULL, NULL)",
+		"insert into node values(1, 0, 2, -1, 0, -1, '.', NULL, NULL, NULL)",
 	};
 
 	if(memory_db) {
@@ -660,6 +662,13 @@ static int version_check(void)
 			"Added an mtime_ns column for nanosecond timestamp resolution.",
 			{
 				"alter table node add column mtime_ns integer default 0",
+			}
+		},
+		{
+			/* Upgrade to version 20 */
+			"Store Lua metadata on directory nodes.",
+			{
+				"alter table node add column metadata blob",
 			}
 		},
 	};
@@ -2188,7 +2197,7 @@ int tup_db_set_type(struct tup_entry *tent, enum TUP_NODE_TYPE type)
 {
 	int rc;
 	sqlite3_stmt **stmt = &stmts[DB_SET_TYPE];
-	static char s[] = "update node set type=? where id=?";
+	static char s[] = "update node set type=?, metadata=NULL where id=?";
 
 	transaction_check("%s [%i, %lli]", s, type, tent->tnode.tupid);
 	if(!*stmt) {
@@ -6438,6 +6447,73 @@ int tup_db_write_outputs(FILE *f, struct tup_entry *cmdtent,
 	free_tent_tree(&orig_exclusion_root);
 	free_tent_tree(&output_root);
 	return 0;
+}
+
+/* Metadata belongs to the directory node in the active variant. SQL NULL
+ * denotes no publication. A published empty table has its own encoding.
+ */
+int tup_db_set_metadata(tupid_t dt, const char *data, size_t len)
+{
+	static const char sql[] = "update node set metadata=?1 where id=?2 and metadata is not ?1";
+	sqlite3_stmt **stmt = &stmts[DB_SET_METADATA];
+	int rc = -1;
+
+	transaction_check("%s [%lli]", sql, dt);
+	if(!*stmt && sqlite3_prepare_v2(tup_db, sql, sizeof(sql), stmt, NULL) != SQLITE_OK)
+		goto out;
+	if(sqlite3_bind_blob64(*stmt, 1, data, len, SQLITE_STATIC) != SQLITE_OK ||
+	   sqlite3_bind_int64(*stmt, 2, dt) != SQLITE_OK ||
+	   sqlite3_step(*stmt) != SQLITE_DONE)
+		goto out;
+	/* Like directory input links, snapshots can change during a refactor.
+	 * The usual refactor checks still apply to the resulting rules.
+	 */
+	expected_changes += sqlite3_changes(tup_db);
+	rc = 0;
+out:
+	if(rc < 0)
+		fprintf(stderr, "Error storing Tupfile metadata: %s\n", sqlite3_errmsg(tup_db));
+	if(*stmt)
+		sqlite3_clear_bindings(*stmt);
+	if(msqlite3_reset(*stmt) != SQLITE_OK)
+		return -1;
+	return rc;
+}
+
+int tup_db_get_metadata(tupid_t dt, struct buf *b)
+{
+	static const char sql[] = "select metadata from node where id=?";
+	sqlite3_stmt **stmt = &stmts[DB_GET_METADATA];
+	int rc = -1;
+
+	transaction_check("%s [%lli]", sql, dt);
+	if(!*stmt && sqlite3_prepare_v2(tup_db, sql, sizeof(sql), stmt, NULL) != SQLITE_OK)
+		goto out;
+	if(sqlite3_bind_int64(*stmt, 1, dt) != SQLITE_OK ||
+	   sqlite3_step(*stmt) != SQLITE_ROW)
+		goto out;
+	if(sqlite3_column_type(*stmt, 0) != SQLITE_NULL) {
+		const void *data = sqlite3_column_blob(*stmt, 0);
+		b->len = sqlite3_column_bytes(*stmt, 0);
+		if(!data) {
+			fprintf(stderr, "Invalid metadata for directory %lli: empty blob\n", dt);
+			goto out_reset;
+		}
+		b->s = malloc(b->len);
+		if(!b->s) {
+			perror("malloc");
+			goto out_reset;
+		}
+		memcpy(b->s, data, b->len);
+	}
+	rc = 0;
+out:
+	if(rc < 0)
+		fprintf(stderr, "Error loading Tupfile metadata: %s\n", sqlite3_errmsg(tup_db));
+out_reset:
+	if(msqlite3_reset(*stmt) != SQLITE_OK)
+		return -1;
+	return rc;
 }
 
 struct write_dir_input_data {

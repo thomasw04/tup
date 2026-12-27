@@ -192,6 +192,98 @@ tup_append_assignment = function(a, b)
 	return result
 end
 
+local list_meta = tup_table_meta
+local formats = { i = "<i8", n = "<d", s = "<s4", r = "<I4" }
+
+-- A table's position in the queue is its ID. Queue it before visiting
+-- its entries so repeated references and cycles both use the same ID.
+local function serialize(value, context)
+	context = context or "serialized value"
+	local bytes, tables, ids = {}, {}, {}
+
+	local function write(v)
+		local kind = type(v)
+		local tag
+		if kind == "nil" then
+			tag = "Z"
+		elseif kind == "boolean" then
+			tag = v and "Y" or "N"
+		elseif kind == "number" then
+			tag = math.type(v) == "integer" and "i" or "n"
+		elseif kind == "string" then
+			tag = "s"
+		elseif kind ~= "table" then
+			error("Unsupported type in " .. context .. ": " .. kind)
+		elseif ids[v] then
+			tag, v = "r", ids[v]
+		else
+			local mt = debug.getmetatable(v)
+			if mt and not rawequal(mt, list_meta) then
+				error("Unsupported metatable in " .. context)
+			end
+			tables[#tables + 1] = v
+			ids[v] = #tables
+			tag = mt and "L" or "T"
+		end
+
+		bytes[#bytes + 1] = tag
+		if formats[tag] then
+			bytes[#bytes + 1] = string.pack(formats[tag], v)
+		end
+	end
+
+	write(value)
+	for _, t in ipairs(tables) do
+		for key, v in next, t do
+			write(key)
+			write(v)
+		end
+		bytes[#bytes + 1] = "."
+	end
+	return table.concat(bytes)
+end
+
+-- Read one value and return the next byte position, like string.unpack.
+-- Supplying a destination for the root table preserves references to it
+-- when combining several serialized tables.
+local function deserialize(data, pos, destination)
+	pos = pos or 1
+	local tables = {}
+
+	local function read(into)
+		local tag = data:sub(pos, pos)
+		pos = pos + 1
+		if tag == "Z" then
+			return nil
+		elseif tag == "Y" or tag == "N" then
+			return tag == "Y"
+		elseif tag == "T" or tag == "L" then
+			local t = into or {}
+			if tag == "L" then setmetatable(t, list_meta) end
+			tables[#tables + 1] = t
+			return t
+		end
+
+		local format = assert(formats[tag], "Invalid serialized value")
+		local value
+		value, pos = string.unpack(format, data, pos)
+		if tag == "r" then
+			value = assert(tables[value], "Invalid table reference")
+		end
+		return value
+	end
+
+	local value = read(destination)
+	for _, t in ipairs(tables) do
+		while data:sub(pos, pos) ~= "." do
+			local key = read()
+			t[key] = read()
+		end
+		pos = pos + 1
+	end
+	return value, pos
+end
+
 -- "Global" variables from parsing a Tupfile are put into tupvars instead of _G
 -- to avoid cross-Tupfile pollution. Since we might stop parsing a Tupfile
 -- partway through in order to parse a dependent Tupfile, there is a stack of
@@ -199,6 +291,7 @@ end
 
 local tupvars = {}
 local top
+
 tup_push_state = function()
 	local state = {}
 	table.insert(tupvars, state)
@@ -216,6 +309,47 @@ end
 
 tup_set_var = function(var, value)
 	top[var] = value
+end
+
+-- Keep publications in the current Tupfile's state under a private key.
+local metadata_key = {}
+
+tup.addmetadata = function(fields)
+	if type(fields) ~= "table" then
+		error("tup.addmetadata() expects a table", 2)
+	end
+	local state = top[metadata_key] or { names = {}, snapshots = {} }
+	for name in next, fields do
+		if type(name) ~= "string" or name == "" then
+			error("Metadata field names must be non-empty strings", 2)
+		end
+		if state.names[name] then
+			error("Duplicate metadata field: " .. name, 2)
+		end
+	end
+
+	-- A failed snapshot must leave all its field names available.
+	local snapshot = serialize(fields, "Tupfile metadata")
+	table.insert(state.snapshots, snapshot)
+	for name in next, fields do
+		state.names[name] = true
+	end
+	top[metadata_key] = state
+end
+
+tup_get_metadata = function()
+	local state = top[metadata_key]
+	if state then return table.concat(state.snapshots) end
+end
+
+tup_decode_metadata = function(data)
+	local result, pos = {}, 1
+	while pos <= #data do
+		local fields
+		fields, pos = deserialize(data, pos, result)
+		assert(fields == result, "Expected a metadata table")
+	end
+	return result
 end
 
 -- The tup_environ overrides _ENV when parsing a lua Tupfile. This is used to

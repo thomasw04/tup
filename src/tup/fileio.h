@@ -35,6 +35,7 @@ enum {
 	SOTGV_CREATE_GHOSTS,
 	SOTGV_CREATE_DIRS,
 	SOTGV_IGNORE_DIRS,
+	SOTGV_LOOKUP, /* Return 0 for a missing directory, -1 for an error. */
 };
 
 int create_name_file(tupid_t dt, const char *file, struct timespec mtime,

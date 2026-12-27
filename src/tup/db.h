@@ -36,6 +36,7 @@
 extern struct timespec INVALID_MTIME;
 extern struct timespec EXTERNAL_DIRECTORY_MTIME;
 
+struct buf;
 struct tup_entry;
 struct tup_env;
 struct variant;
@@ -145,6 +146,8 @@ int tup_db_write_inputs(FILE *f, tupid_t cmdid, struct tent_entries *input_root,
 			struct tup_entry *group,
 			struct tup_entry *old_group,
 			int refactoring);
+int tup_db_set_metadata(tupid_t dt, const char *data, size_t len);
+int tup_db_get_metadata(tupid_t dt, struct buf *b);
 int tup_db_write_dir_inputs(FILE *f, tupid_t dt, struct tent_entries *root);
 int tup_db_get_inputs(tupid_t cmdid, struct tent_entries *sticky_root,
 		      struct tent_entries *normal_root,

@@ -411,6 +411,56 @@ static int tuplua_function_getrelativedir(lua_State *ls)
 	return 1;
 }
 
+static int tuplua_function_getmetadata(lua_State *ls)
+{
+	struct tupfile *tf = top_tupfile();
+	struct tup_entry *dir;
+	struct buf b = {NULL, 0};
+	tupid_t dt;
+	size_t len;
+	const char *path;
+
+	luaL_checktype(ls, 1, LUA_TSTRING);
+	path = lua_tolstring(ls, 1, &len);
+	if(!len || strlen(path) != len)
+		return luaL_error(ls, "Invalid metadata directory");
+
+	/* Resolve relative to the processing directory, even in an include. */
+	dt = find_dir_tupid_dt(tf->tent->tnode.tupid, path, NULL, SOTGV_LOOKUP, 0);
+	if(dt < 0 || (dt && tup_entry_add(dt, &dir) < 0)) {
+		tf->dependency_error = -1;
+		return luaL_error(ls, "Failed to resolve metadata directory: '%s'", path);
+	}
+	if(!dt || (dir->type != TUP_NODE_DIR && dir->type != TUP_NODE_GENERATED_DIR))
+		return luaL_error(ls, "No such metadata directory: '%s'", path);
+	if(tup_entry_variant(dir) != tf->variant)
+		return luaL_error(ls, "Cannot read metadata from another variant: '%s'", path);
+
+	/* Record the dependency even if this directory publishes nothing. */
+	if(parse_dependent_directory(tf, dir) < 0)
+		return luaL_error(ls, "Failed to process metadata directory: '%s'", path);
+	if(tup_db_get_metadata(dt, &b) < 0) {
+		tf->dependency_error = -1;
+		free(b.s);
+		return luaL_error(ls, "Failed to load Tupfile metadata");
+	}
+	if(!b.s) {
+		lua_pushnil(ls);
+		return 1;
+	}
+
+	lua_getglobal(ls, "tup_decode_metadata");
+	lua_pushlstring(ls, b.s, b.len);
+	free(b.s);
+	if(lua_pcall(ls, 1, 1, 0) != LUA_OK) {
+		const char *msg = lua_tostring(ls, -1);
+		tf->dependency_error = -1;
+		fprintf(tf->f, "tup error: Invalid metadata from '%s': %s\n", path, msg ? msg : "decoding failed");
+		return lua_error(ls);
+	}
+	return 1;
+}
+
 static int tuplua_function_getconfig(lua_State *ls)
 {
 	struct tupfile *tf = top_tupfile();
@@ -744,6 +794,7 @@ int tup_lua_parser_new_state(void)
 	tuplua_register_function(gls, "getvariantoutputdir", tuplua_function_getvariantoutputdir);
 	tuplua_register_function(gls, "getdirectory", tuplua_function_getdirectory);
 	tuplua_register_function(gls, "getrelativedir", tuplua_function_getrelativedir);
+	tuplua_register_function(gls, "getmetadata", tuplua_function_getmetadata);
 	tuplua_register_function(gls, "getconfig", tuplua_function_getconfig);
 	tuplua_register_function(gls, "glob", tuplua_function_glob);
 	tuplua_register_function(gls, "export", tuplua_function_export);
@@ -801,11 +852,12 @@ int tup_lua_parser_new_state(void)
 
 int parse_lua_include_rules(struct tupfile *tf)
 {
+	int base = lua_gettop(gls);
 	if(parser_include_rules(tf, "Tuprules.lua") < 0) {
 		if(tf->luaerror == TUPLUA_PENDINGERROR) {
-			assert(lua_gettop(gls) == 2);
+			assert(lua_gettop(gls) == base + 2);
 			fprintf(tf->f, "tup error %s\n", tuplua_tostring(gls, -1));
-			lua_pop(gls, 1);
+			lua_settop(gls, base);
 			tf->luaerror = TUPLUA_ERRORSHOWN;
 		}
 		return -1;
@@ -816,13 +868,17 @@ int parse_lua_include_rules(struct tupfile *tf)
 int parse_lua_tupfile(struct tupfile *tf, struct buf *b, const char *name)
 {
 	struct tuplua_reader_data lrd = {b, 0};
+	/* A rule or metadata lookup can start a nested parse with its own
+	 * arguments still on the stack. Put the traceback handler above them.
+	 */
+	int base = lua_gettop(gls);
 
 	lua_getfield(gls, LUA_REGISTRYINDEX, "tup_traceback");
 
 	if(lua_load(gls, &tuplua_reader, &lrd, name, 0) != LUA_OK) {
 		fprintf(tf->f, "tup error %s\n", tuplua_tostring(gls, -1));
 		tf->luaerror = TUPLUA_PENDINGERROR;
-		assert(lua_gettop(gls) == 2);
+		assert(lua_gettop(gls) == base + 2);
 		return -1;
 	}
 
@@ -830,12 +886,12 @@ int parse_lua_tupfile(struct tupfile *tf, struct buf *b, const char *name)
 	lua_getglobal(gls, "tup_environ");
 	lua_setupvalue(gls, -2, 1);
 
-	if(lua_pcall(gls, 0, 0, 1) != LUA_OK) {
+	if(lua_pcall(gls, 0, 0, base + 1) != LUA_OK) {
 		if(tf->luaerror != TUPLUA_ERRORSHOWN)
 			fprintf(tf->f, "tup error %s\n", tuplua_tostring(gls, -1));
 		tf->luaerror = TUPLUA_ERRORSHOWN;
 		lua_pop(gls, 2);
-		assert(lua_gettop(gls) == 0);
+		assert(lua_gettop(gls) == base);
 		return -1;
 	}
 
@@ -860,6 +916,24 @@ void push_tupfile(struct tupfile *tf)
 	luaL_setoutput(gls, tf->f);
 	lua_getglobal(gls, "tup_push_state");
 	lua_call(gls, 0, 0);
+}
+
+int save_tupfile_metadata(struct tupfile *tf)
+{
+	int rc;
+
+	lua_getglobal(gls, "tup_get_metadata");
+	if(lua_pcall(gls, 0, 1, 0) != LUA_OK) {
+		const char *msg = lua_tostring(gls, -1);
+		fprintf(tf->f, "tup error: Failed to finish Tupfile metadata: %s\n", msg ? msg : "unknown error");
+		rc = -1;
+	} else {
+		size_t len;
+		const char *data = lua_tolstring(gls, -1, &len);
+		rc = tup_db_set_metadata(tf->tent->tnode.tupid, data, len);
+	}
+	lua_pop(gls, 1);
+	return rc;
 }
 
 void pop_tupfile(void)
