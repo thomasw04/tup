@@ -264,7 +264,17 @@ Legacy secondary command. Calling 'tup upd' is equivalent to simply calling 'tup
 .SH INI FILE
 The tup command can be run from anywhere in the source tree. It uses the information from all Tupfiles (see the \fBTUPFILES\fR section) as well as its own dynamic database, which is maintained in the .tup directory located at the root of the project. The .tup directory can be created manually with the 'tup init' command, or you can have it run automatically by adding an empty Tupfile.ini file at the root of the project's version control repository.
 
-The contents of the Tupfile.ini file are ignored.
+The \fBvariant\fP command reads the optional [variant] section of the root Tupfile.ini.
+For example, the following setting places the variant for configs/kernel.config in out/kernel.
+.PP
+.nf
+[variant]
+directory = out
+.fi
+.PP
+The directory names a single folder at the project root and is created if needed.
+The optional prefix defaults to empty when a directory is specified and to build- otherwise.
+An explicit empty prefix removes the prefix.
 
 .SH OPTIONS FILES
 Tup allows for a variety of configuration files. These files affect the behavior of tup as a program, but not tup as a build system. That is to say, changing any of these options should not affect the end result of a successful build, but may affect how tup gets there (e.g. how many compile jobs to run in parallel).

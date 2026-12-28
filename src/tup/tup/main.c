@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <errno.h>
+#include "ini.h"
 #include "tup/colors.h"
 #include "tup/config.h"
 #include "tup/lock.h"
@@ -808,33 +809,46 @@ static int dir_empty(const char *dirname)
 	return 1;
 }
 
-static int create_variant(const char *config_path)
+struct variant_options {
+	char directory[INI_MAX_LINE];
+	char prefix[INI_MAX_LINE];
+	int has_prefix;
+};
+
+static int variant_option(void *user, const char *section, const char *name, const char *value)
+{
+	struct variant_options *opts = user;
+
+	if(strcmp(section, "variant") != 0)
+		return 1;
+	if(strcmp(name, "directory") == 0) {
+		if(value[0] == '.' || strpbrk(value, "/\\:"))
+			return 0;
+		strcpy(opts->directory, value);
+	} else if(strcmp(name, "prefix") == 0) {
+		if(value[0] == '.' || strpbrk(value, "/\\:"))
+			return 0;
+		strcpy(opts->prefix, value);
+		opts->has_prefix = 1;
+	}
+	return 1;
+}
+
+static int create_variant(const char *config_path, const struct variant_options *opts)
 {
 	char dirname[PATH_MAX];
 	char linkpath[PATH_MAX];
 	char linkdest[PATH_MAX];
-	const char *dot;
-	const char *last_slash;
-	const char *filename;
+	const char *filename = strrchr(config_path, '/');
+	const char *up = opts->directory[0] ? "../../" : "../";
+	int len;
 
-	last_slash = strrchr(config_path, '/');
-	if(last_slash) {
-		filename = last_slash + 1;
-	} else {
-		filename = config_path;
-	}
-
-	dot = strchr(filename, '.');
-	if(dot) {
-		int len = dot-filename;
-		snprintf(dirname, sizeof(dirname), "build-%.*s", len, filename);
-	} else {
-		snprintf(dirname, sizeof(dirname), "build-%s", filename);
-	}
-	dirname[sizeof(dirname)-1] = 0;
-	if(fchdir(tup_top_fd()) < 0) {
-		perror("fchdir");
-		fprintf(stderr, "tup error: Unable to fchdir to the top of the tup hierarchy.\n");
+	filename = filename ? filename + 1 : config_path;
+	len = strcspn(filename, ".");
+	if((!len && !opts->prefix[0]) ||
+	   snprintf(dirname, sizeof(dirname), "%s%s%s%.*s", opts->directory,
+		    opts->directory[0] ? "/" : "", opts->prefix, len, filename) >= (signed)sizeof(dirname)) {
+		fprintf(stderr, "tup error: Invalid variant name for '%s'.\n", config_path);
 		return -1;
 	}
 	if(mkdir(dirname, 0777) < 0) {
@@ -849,20 +863,15 @@ static int create_variant(const char *config_path)
 			}
 		} else {
 			perror(dirname);
-			fprintf(stderr, "tup error: Unable to create variant directory '%s' at the top of the tup hierarchy.\n", dirname);
+			fprintf(stderr, "tup error: Unable to create variant directory '%s'.\n", dirname);
 			return -1;
 		}
 	}
-	if(get_sub_dir_len()) {
-		if(snprintf(linkpath, sizeof(linkpath), "../%s/%s", get_sub_dir(), config_path) >= (signed)sizeof(linkpath)) {
-			fprintf(stderr, "tup error: linkpath is too small to fit the tup.config symlink path.\n");
-			return -1;
-		}
-	} else {
-		if(snprintf(linkpath, sizeof(linkpath), "../%s", config_path) >= (signed)sizeof(linkpath)) {
-			fprintf(stderr, "tup error: linkpath is too small to fit the tup.config symlink path.\n");
-			return -1;
-		}
+	if(snprintf(linkpath, sizeof(linkpath), "%s%s%s%s", up,
+		    get_sub_dir_len() ? get_sub_dir() : "", get_sub_dir_len() ? "/" : "",
+		    config_path) >= (signed)sizeof(linkpath)) {
+		fprintf(stderr, "tup error: linkpath is too small to fit the tup.config symlink path.\n");
+		return -1;
 	}
 	if(snprintf(linkdest, sizeof(linkdest), "%s/tup.config", dirname) >= (signed)sizeof(linkdest)) {
 		fprintf(stderr, "tup error: linkdest is too small to fit the tup.config symlink destination.\n");
@@ -891,17 +900,36 @@ static int create_variant(const char *config_path)
 
 static int variant(int argc, char **argv)
 {
-	int x;
+	struct variant_options opts = {0};
+	int x, rc;
 
 	if(argc < 1) {
 		fprintf(stderr, "Usage: variant foo.config [bar.config] [...]\n");
-		fprintf(stderr, "This will create a build-foo directory with a tup.config symlink to foo.config\n");
 		return -1;
+	}
+	if(fchdir(tup_top_fd()) < 0) {
+		perror("fchdir");
+		return -1;
+	}
+	rc = ini_parse("Tupfile.ini", variant_option, &opts);
+	if(rc && !(rc == -1 && errno == ENOENT)) {
+		fprintf(stderr, "tup error: Failed to read variant settings in Tupfile.ini (line %d).\n", rc);
+		return -1;
+	}
+	if(opts.directory[0]) {
+		struct stat st;
+		if(mkdir(opts.directory, 0777) < 0 &&
+		   (errno != EEXIST || lstat(opts.directory, &st) < 0 || !S_ISDIR(st.st_mode))) {
+			fprintf(stderr, "tup error: Cannot use variant directory '%s'.\n", opts.directory);
+			return -1;
+		}
+	} else if(!opts.has_prefix) {
+		strcpy(opts.prefix, "build-");
 	}
 	if(tup_db_begin() < 0)
 		return -1;
 	for(x=0; x<argc; x++) {
-		if(create_variant(argv[x]) < 0)
+		if(create_variant(argv[x], &opts) < 0)
 			return -1;
 	}
 	if(tup_db_commit() < 0)
